@@ -25,7 +25,6 @@ pub fn call(method: &str, params: Value) -> io::Result<Value> {
 /// A pane the peek can show, with its viewport size in cells.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Source {
-    /// The server the pane lives on; `pane_id` means nothing without it.
     pub owner: Owner,
     pub pane_id: String,
     pub name: String,
@@ -100,7 +99,6 @@ enum Placement<'a> {
     /// Session-modal popup, available on every herdr.
     Popup,
     /// Non-modal float (fork herdr), hidden while `hide_while_focused` is the focused pane.
-    /// `focus` gives it keyboard focus on open.
     Float { hide_while_focused: Option<&'a str>, focus: bool },
 }
 
@@ -125,8 +123,7 @@ pub fn open_peek(
         let params = open_params(&plugin_id, placement, width.clone(), height.clone(), env.clone());
         call("plugin.pane.open", params).map(drop)
     };
-    // Fork builds before float focus reject `focus` on a float; the modal popup still
-    // takes typing, which an unfocused picker float would not.
+    // herdr builds without float focus reject `focus: true` (invalid_params); the modal popup still takes typing.
     open(float_placement(source)).or_else(|_| open(Placement::Popup))
 }
 
@@ -178,7 +175,7 @@ pub fn parse_snapshot(snap: &Value, owner: &Owner) -> Option<Snapshot> {
         .as_array()?
         .iter()
         .filter_map(|pane| {
-            let pane_id = pane["pane_id"].as_str().filter(|id| crate::machine::check_pane_id(id).is_ok())?;
+            let pane_id = pane["pane_id"].as_str().filter(|id| crate::machine::is_valid_pane_id(id))?;
             let rect = layouts.iter().find_map(|layout| {
                 layout["panes"]
                     .as_array()?
@@ -342,7 +339,7 @@ mod tests {
         assert_eq!(source.hide_rule(), Some("w1:p1"));
         assert_eq!(source.title(), "ws/tab/claude");
         assert_eq!(source.key().to_string(), "w1:p1");
-        source.owner = Owner::Machine(crate::machine::test_machine("af84", "gpu"));
+        source.owner = Owner::Machine(crate::machine::test_support::test_machine("af84", "gpu"));
         assert_eq!(Source::from_info(source.owner.clone(), "w1:p1".into(), &source.info()), Some(source.clone()));
         assert_eq!(Source::from_info(Owner::Local, "w1:p1".into(), &json!({"name": "x", "cols": 0, "rows": 9})), None);
         assert_eq!(source.hide_rule(), None);

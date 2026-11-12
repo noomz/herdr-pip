@@ -17,9 +17,7 @@ pub struct Machine {
     /// What `--machine` and a stored `PIP_SOURCE` use; stable across label renames.
     pub id: String,
     pub label: String,
-    /// Raw ssh destination.
     target: String,
-    /// Remote herdr session name.
     session: String,
 }
 
@@ -119,7 +117,7 @@ impl FromStr for SourceKey {
             Some((pane_id, machine)) => (pane_id, Some(machine)),
             None => (s, None),
         };
-        if machine == Some("") || check_pane_id(pane_id).is_err() {
+        if machine == Some("") || !is_valid_pane_id(pane_id) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("bad source {s:?}")));
         }
         Ok(SourceKey { machine: machine.map(str::to_string), pane_id: pane_id.to_string() })
@@ -127,11 +125,8 @@ impl FromStr for SourceKey {
 }
 
 /// A pane id herdr's CLI takes as an argument: one that starts with `-` would parse as a flag.
-pub fn check_pane_id(id: &str) -> io::Result<&str> {
-    if id.is_empty() || id.starts_with('-') {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("bad pane id {id:?}")));
-    }
-    Ok(id)
+pub fn is_valid_pane_id(id: &str) -> bool {
+    !id.is_empty() && !id.starts_with('-')
 }
 
 /// The enabled machines this server's herdr knows, in catalog order. Empty when the list
@@ -172,7 +167,7 @@ fn parse_machine_list(json: &[u8]) -> Vec<Arc<Machine>> {
 
 fn parse_api_snapshot(stdout: &[u8], owner: &Owner) -> io::Result<Snapshot> {
     let response: Value = serde_json::from_slice(stdout)?;
-    if let Some((_, message)) = api_error(stdout) {
+    if let Some((_, message)) = error_of(&response) {
         return Err(io::Error::other(message));
     }
     herdr::parse_snapshot(&response["result"]["snapshot"], owner)
@@ -181,7 +176,10 @@ fn parse_api_snapshot(stdout: &[u8], owner: &Owner) -> io::Result<Snapshot> {
 
 /// `(code, message)` of a herdr `{"error": ...}` response.
 fn api_error(json: &[u8]) -> Option<(String, String)> {
-    let response: Value = serde_json::from_slice(json).ok()?;
+    error_of(&serde_json::from_slice(json).ok()?)
+}
+
+fn error_of(response: &Value) -> Option<(String, String)> {
     let error = response.get("error")?;
     let code = error["code"].as_str().unwrap_or("error").to_string();
     let message = error["message"].as_str().filter(|m| !m.is_empty()).map_or_else(|| code.clone(), str::to_string);
@@ -216,8 +214,7 @@ fn unwrap_debug_error(line: &str) -> String {
     reason.unwrap_or(message).to_string()
 }
 
-/// The first non-empty line of a child's stderr.
-pub fn first_line(stderr: &[u8]) -> Option<String> {
+fn first_line(stderr: &[u8]) -> Option<String> {
     String::from_utf8_lossy(stderr).lines().map(str::trim).find(|line| !line.is_empty()).map(str::to_string)
 }
 
@@ -302,8 +299,12 @@ fn herdr_cli() -> Command {
 }
 
 #[cfg(test)]
-pub fn test_machine(id: &str, label: &str) -> Arc<Machine> {
-    Arc::new(Machine { id: id.into(), label: label.into(), target: label.into(), session: "default".into() })
+pub(crate) mod test_support {
+    use super::*;
+
+    pub fn test_machine(id: &str, label: &str) -> Arc<Machine> {
+        Arc::new(Machine { id: id.into(), label: label.into(), target: label.into(), session: "default".into() })
+    }
 }
 
 #[cfg(test)]
@@ -331,7 +332,9 @@ mod tests {
         assert!("".parse::<SourceKey>().is_err());
         assert!("--help".parse::<SourceKey>().is_err());
         assert!("-w1@gpu".parse::<SourceKey>().is_err());
-        assert_eq!(check_pane_id("w1:p-1").unwrap(), "w1:p-1");
+        assert!(is_valid_pane_id("w1:p-1"));
+        assert!(!is_valid_pane_id("-w1"));
+        assert!(!is_valid_pane_id(""));
     }
 
     #[test]

@@ -99,7 +99,10 @@ impl Observer {
             let mut first = None;
             for line in BufReader::new(stderr).lines() {
                 let Ok(line) = line else { break };
-                first = first.or_else(|| crate::machine::first_line(line.as_bytes()));
+                let line = line.trim();
+                if first.is_none() && !line.is_empty() {
+                    first = Some(line.to_string());
+                }
             }
             first
         });

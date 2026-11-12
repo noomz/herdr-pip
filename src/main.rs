@@ -68,7 +68,6 @@ fn launch() -> io::Result<()> {
     herdr::open_peek(source.hide_rule(), json!(width), json!(height), env)
 }
 
-/// The source `key` names, read from its owner.
 fn find_source(key: &SourceKey) -> io::Result<Source> {
     owner_of(key)?
         .snapshot()?
@@ -78,7 +77,6 @@ fn find_source(key: &SourceKey) -> io::Result<Source> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("pane {key} not found")))
 }
 
-/// Reads herdr's machine catalog only for a machine's key.
 fn owner_of(key: &SourceKey) -> io::Result<Owner> {
     let catalog = if key.machine.is_some() { machine::catalog() } else { Vec::new() };
     machine::resolve(key, &catalog)
@@ -112,8 +110,6 @@ fn peek() -> io::Result<()> {
     let own_pane = std::env::var("HERDR_PANE_ID").ok();
     let mut inbox = Inbox::new();
     let mut notice = None;
-    // An unresolvable or unobservable source opens the picker with the reason instead of an
-    // empty float.
     let start = std::env::var("PIP_SOURCE").ok().filter(|id| !id.is_empty());
     let mut view = match start.map(|raw| start_source(&raw).and_then(View::mirror)) {
         Some(Ok(view)) => view,
@@ -283,7 +279,6 @@ impl View {
     }
 }
 
-/// Errors name the source's machine.
 fn observe(source: &Source) -> io::Result<Observer> {
     source
         .owner
@@ -296,7 +291,6 @@ fn observe(source: &Source) -> io::Result<Observer> {
 /// read for a machine's source neither blocks nor is mistaken for a check of the next one.
 struct SizeCheck {
     next: Instant,
-    /// The source whose check has not reported yet.
     in_flight: Option<SourceKey>,
 }
 
@@ -352,7 +346,6 @@ fn show_picker(float_id: Option<&str>, own_pane: Option<&str>, inbox: &mut Inbox
     picker(own_pane, inbox)
 }
 
-/// Local rows now; each saved machine's rows arrive through `inbox`.
 fn picker(own_pane: Option<&str>, inbox: &mut Inbox) -> io::Result<View> {
     let machines = machine::catalog();
     let round = inbox.gather(&machines);
@@ -647,7 +640,7 @@ mod tests {
     #[test]
     fn a_size_note_applies_only_to_the_shown_source() {
         let now = Instant::now();
-        let remote = Source { owner: Owner::Machine(machine::test_machine("af84", "gpu")), ..source(80, 24) };
+        let remote = Source { owner: Owner::Machine(machine::test_support::test_machine("af84", "gpu")), ..source(80, 24) };
         let local = source(80, 24);
         let mut check = SizeCheck { next: now, in_flight: Some(remote.key()) };
         assert!(check.due(&local, now), "a hung check of the previous source holds up the shown one");

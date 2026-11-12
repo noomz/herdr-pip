@@ -44,7 +44,7 @@ impl Inbox {
         self.round
     }
 
-    /// Posts exactly one `Note::Sized`, so the loop can count checks in flight.
+    /// Posts exactly one `Note::Sized`, so `SizeCheck::in_flight` clears.
     pub fn check_size(&self, source: &Source) {
         let (tx, owner, key) = (self.tx.clone(), source.owner.clone(), source.key());
         std::thread::spawn(move || {

@@ -52,7 +52,7 @@ impl Picker {
         }
     }
 
-    /// Sets `machine`'s rows, or why it has none. Replaces rows it had, so a repeat is harmless.
+    /// Sets `machine`'s rows, or why it has none.
     pub fn merge(&mut self, machine: &Arc<Machine>, result: Result<Vec<Source>, String>) {
         let Some(entry) = self.machines.iter_mut().find(|(m, _)| m.id == machine.id) else { return };
         self.sources.retain(|s| s.owner.machine().is_none_or(|m| m.id != machine.id));
@@ -220,7 +220,8 @@ fn row_text(source: &Source, cols: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::machine::{test_machine, Owner};
+    use crate::machine::test_support::test_machine;
+    use crate::machine::Owner;
 
     fn source(id: &str, status: Option<&str>, seq: u64) -> Source {
         Source {
