@@ -1,5 +1,6 @@
 mod herdr;
 mod kitty;
+mod machine;
 mod mirror;
 mod picker;
 mod raster;
@@ -146,7 +147,7 @@ fn peek() -> io::Result<()> {
             Action::Close => return Ok(()),
             Action::Jump => {
                 let View::Mirror { source, .. } = &view else { continue };
-                match herdr::focus(&source.pane_id) {
+                match source.owner.focus(&source.pane_id) {
                     Ok(()) if float_id.is_none() => return Ok(()),
                     Ok(()) => notice = None,
                     Err(err) => notice = Some(err.to_string()),
@@ -166,7 +167,7 @@ fn peek() -> io::Result<()> {
                     continue;
                 };
                 let (width, height) = ratio_size(source, herdr::snapshot()?.area, scale);
-                if let Err(err) = herdr::retarget_float(float_id, Some(&source.pane_id), json!(width), json!(height)) {
+                if let Err(err) = herdr::retarget_float(float_id, source.hide_rule(), json!(width), json!(height)) {
                     notice = Some(err.to_string());
                 }
                 screen.invalidate();
@@ -196,7 +197,7 @@ fn peek() -> io::Result<()> {
                 if let Some(float_id) = &float_id {
                     let (width, height) = ratio_size(source, snap.area, scale);
                     let retargeted =
-                        herdr::retarget_float(float_id, Some(&source.pane_id), json!(width), json!(height));
+                        herdr::retarget_float(float_id, source.hide_rule(), json!(width), json!(height));
                     notice = retargeted.err().map(|err| err.to_string());
                 }
                 view = View::mirror(source.clone())?;
@@ -367,7 +368,7 @@ fn resized_source(source: &Source) -> Option<Source> {
 }
 
 fn top_row_text(source: &Source, notice: Option<&str>) -> String {
-    let mut text = source.name.clone();
+    let mut text = source.title();
     if let Some(status) = source.status.as_deref() {
         text = format!("{text} · {status}");
     }
@@ -517,7 +518,7 @@ mod tests {
     use super::*;
 
     fn source(cols: u16, rows: u16) -> Source {
-        Source { pane_id: "w1:p1".into(), name: "ws/tab/pane".into(), status: None, state_change_seq: 0, cols, rows }
+        Source { owner: machine::Owner::Local, pane_id: "w1:p1".into(), name: "ws/tab/pane".into(), status: None, state_change_seq: 0, cols, rows }
     }
 
     #[test]

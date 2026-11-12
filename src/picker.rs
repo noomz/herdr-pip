@@ -1,6 +1,8 @@
 //! Picker: the candidate source panes, attention-first, with type-to-filter.
 
 use crate::herdr::{Snapshot, Source};
+use crate::machine::Machine;
+use std::sync::Arc;
 
 /// A snapshot of candidate sources, refreshed each time the picker is shown.
 pub struct Picker {
@@ -22,8 +24,7 @@ impl Picker {
             .filter(|s| Some(s.pane_id.as_str()) != own_pane)
             .cloned()
             .collect();
-        // Stable: panes that tie keep the snapshot's workspace/tab order.
-        sources.sort_by_key(|s| std::cmp::Reverse((attention(s.status.as_deref()), s.state_change_seq)));
+        sort(&mut sources, &[]);
         Picker { sources, filter: String::new(), selected: 0, offset: 0 }
     }
 
@@ -91,6 +92,19 @@ impl Picker {
     }
 }
 
+/// Attention first, then Local before machines in catalog order, then most recent. Each
+/// server counts state changes on its own, so recency orders only rows of one server.
+/// Stable: rows that tie keep the snapshot's workspace/tab order.
+fn sort(sources: &mut [Source], machines: &[Arc<Machine>]) {
+    let rank = |s: &Source| {
+        s.owner.machine().map_or(0, |m| 1 + machines.iter().position(|c| c.id == m.id).unwrap_or(machines.len()))
+    };
+    let attention = |s: &Source| attention(s.status.as_deref());
+    sources.sort_by(|a, b| {
+        attention(b).cmp(&attention(a)).then(rank(a).cmp(&rank(b))).then(b.state_change_seq.cmp(&a.state_change_seq))
+    });
+}
+
 /// herdr's attention order: blocked, done (finished, unseen), working, idle, plain shell.
 fn attention(status: Option<&str>) -> u8 {
     match status {
@@ -122,9 +136,11 @@ fn row_text(source: &Source, cols: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::machine::{test_machine, Owner};
 
     fn source(id: &str, status: Option<&str>, seq: u64) -> Source {
         Source {
+            owner: Owner::Local,
             pane_id: id.into(),
             name: format!("ws/tab/{id}"),
             status: status.map(str::to_string),
@@ -205,5 +221,25 @@ mod tests {
         picker.set_filter("zzz".into());
         assert_eq!(text(&picker.lines(40, 5)), ["\x1b[2m  no match"]);
         assert!(picker.selected().is_none());
+    }
+
+    #[test]
+    fn orders_attention_then_local_before_machines_then_recency_within_a_server() {
+        let (gpu, linuxpc) = (test_machine("af84", "gpu"), test_machine("a8d8", "linuxpc"));
+        let on = |machine: &Arc<Machine>, id: &str, status: Option<&str>, seq: u64| Source {
+            owner: Owner::Machine(Arc::clone(machine)),
+            ..source(id, status, seq)
+        };
+        let mut sources = vec![
+            on(&linuxpc, "o-idle", Some("idle"), 900),
+            source("l-idle", Some("idle"), 1),
+            on(&gpu, "d-idle-old", Some("idle"), 2),
+            on(&gpu, "d-idle-new", Some("idle"), 50),
+            on(&linuxpc, "o-blocked", Some("blocked"), 1),
+            source("l-shell", None, 0),
+        ];
+        sort(&mut sources, &[gpu, linuxpc]);
+        let ids: Vec<&str> = sources.iter().map(|s| s.pane_id.as_str()).collect();
+        assert_eq!(ids, ["o-blocked", "l-idle", "d-idle-new", "d-idle-old", "o-idle", "l-shell"]);
     }
 }

@@ -15,9 +15,13 @@ pub fn write(name: &str, value: &str) -> io::Result<()> {
 }
 
 fn dir() -> Option<PathBuf> {
-    let state_home = std::env::var_os("XDG_STATE_HOME")
+    Some(state_home()?.join("herdr-pip"))
+}
+
+/// `$XDG_STATE_HOME`, else `~/.local/state`.
+pub fn state_home() -> Option<PathBuf> {
+    std::env::var_os("XDG_STATE_HOME")
         .filter(|dir| !dir.is_empty())
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state")))?;
-    Some(state_home.join("herdr-pip"))
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state")))
 }

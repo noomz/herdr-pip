@@ -1,5 +1,6 @@
 //! Raw JSON client for the herdr socket: one newline-delimited request per connection.
 
+use crate::machine::{Owner, SourceKey};
 use serde_json::{json, Map, Value};
 use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
@@ -24,6 +25,8 @@ pub fn call(method: &str, params: Value) -> io::Result<Value> {
 /// A pane the peek can show, with its viewport size in cells.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Source {
+    /// The server the pane lives on; `pane_id` means nothing without it.
+    pub owner: Owner,
     pub pane_id: String,
     pub name: String,
     pub status: Option<String>,
@@ -31,6 +34,26 @@ pub struct Source {
     pub state_change_seq: u64,
     pub cols: u16,
     pub rows: u16,
+}
+
+impl Source {
+    pub fn key(&self) -> SourceKey {
+        SourceKey { machine: self.owner.machine().map(|m| m.id.clone()), pane_id: self.pane_id.clone() }
+    }
+
+    /// The pane a float hides while focused. herdr checks it against the Local focus, and a
+    /// machine's pane id can name an unrelated Local pane.
+    pub fn hide_rule(&self) -> Option<&str> {
+        matches!(self.owner, Owner::Local).then_some(self.pane_id.as_str())
+    }
+
+    /// `[gpu] ws/tab/pane` for a machine's pane, `ws/tab/pane` for a Local one.
+    pub fn title(&self) -> String {
+        match self.owner.label() {
+            Some(label) => format!("[{label}] {}", self.name),
+            None => self.name.clone(),
+        }
+    }
 }
 
 /// The parts of `session.snapshot` the plugin reads.
@@ -42,12 +65,8 @@ pub struct Snapshot {
 }
 
 pub fn snapshot() -> io::Result<Snapshot> {
-    parse_snapshot(&call("session.snapshot", json!({}))?["snapshot"])
+    parse_snapshot(&call("session.snapshot", json!({}))?["snapshot"], &Owner::Local)
         .ok_or_else(|| io::Error::other("session.snapshot: unexpected shape"))
-}
-
-pub fn focus(pane_id: &str) -> io::Result<()> {
-    call("pane.focus", json!({"pane_id": pane_id})).map(drop)
 }
 
 /// Points a float peek at a new source (or none, for the picker) and resizes it.
@@ -119,7 +138,7 @@ fn open_params(
     params
 }
 
-fn parse_snapshot(snap: &Value) -> Option<Snapshot> {
+pub fn parse_snapshot(snap: &Value, owner: &Owner) -> Option<Snapshot> {
     let focused_tab_id = snap["focused_tab_id"].as_str()?;
     let layouts = snap["layouts"].as_array()?;
     let label = |list: &str, key: &str, id: &str| {
@@ -168,6 +187,7 @@ fn parse_snapshot(snap: &Value) -> Option<Snapshot> {
                 .filter(|s| pane["agent"].is_string() && *s != "unknown")
                 .map(str::to_string);
             Some(Source {
+                owner: owner.clone(),
                 pane_id: pane_id.to_string(),
                 name: format!(
                     "{}/{}/{}",
@@ -244,13 +264,14 @@ mod tests {
                  "agent": null, "agent_status": "unknown", "scroll": {"viewport_rows": 63}}
             ]
         });
-        let parsed = parse_snapshot(&snap).unwrap();
+        let parsed = parse_snapshot(&snap, &Owner::Local).unwrap();
         assert_eq!(parsed.area, (252, 65));
         assert_eq!(parsed.focused_pane_id.as_deref(), Some("w1:p2"));
         assert_eq!(
             parsed.sources,
             vec![
                 Source {
+                    owner: Owner::Local,
                     pane_id: "w1:p1".into(),
                     name: "Personal/dev/claude".into(),
                     status: Some("working".into()),
@@ -259,6 +280,7 @@ mod tests {
                     rows: 63,
                 },
                 Source {
+                    owner: Owner::Local,
                     pane_id: "w1:p2".into(),
                     name: "Personal/dev/logs".into(),
                     status: None,
@@ -268,5 +290,25 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn machine_source_has_no_hide_rule_and_a_labelled_title() {
+        let mut source = Source {
+            owner: Owner::Local,
+            pane_id: "w1:p1".into(),
+            name: "ws/tab/claude".into(),
+            status: None,
+            state_change_seq: 0,
+            cols: 80,
+            rows: 24,
+        };
+        assert_eq!(source.hide_rule(), Some("w1:p1"));
+        assert_eq!(source.title(), "ws/tab/claude");
+        assert_eq!(source.key().to_string(), "w1:p1");
+        source.owner = Owner::Machine(crate::machine::test_machine("af84", "gpu"));
+        assert_eq!(source.hide_rule(), None);
+        assert_eq!(source.title(), "[gpu] ws/tab/claude");
+        assert_eq!(source.key().to_string(), "w1:p1@af84");
     }
 }

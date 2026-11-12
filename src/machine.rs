@@ -1,0 +1,403 @@
+//! Which herdr server owns a source pane, and how to reach it. Every source-scoped call
+//! (list, observe, jump, size re-read) goes through `Owner`; nothing else in the crate
+//! knows that `herdr --machine`, `ssh`, or the remote herdr path exist.
+
+use crate::herdr::{self, Snapshot};
+use crate::state;
+use serde_json::{json, Value};
+use std::fmt;
+use std::io;
+use std::process::{Command, Output, Stdio};
+use std::str::FromStr;
+use std::sync::Arc;
+
+/// A saved SSH machine from `herdr machine list --json`, enabled ones only.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Machine {
+    /// What `--machine` and a stored `PIP_SOURCE` use; stable across label renames.
+    pub id: String,
+    pub label: String,
+    /// Raw ssh destination.
+    target: String,
+    /// Remote herdr session name.
+    session: String,
+}
+
+/// The herdr server a source pane lives on. Pane ids are scoped to one server.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Owner {
+    /// The server this peek runs on, reached over `HERDR_SOCKET_PATH`.
+    Local,
+    Machine(Arc<Machine>),
+}
+
+impl Owner {
+    pub fn machine(&self) -> Option<&Arc<Machine>> {
+        match self {
+            Owner::Local => None,
+            Owner::Machine(machine) => Some(machine),
+        }
+    }
+
+    pub fn label(&self) -> Option<&str> {
+        self.machine().map(|m| m.label.as_str())
+    }
+
+    /// Every pane on this server. For a machine this is an ssh exec (0.3 to 0.5 s warm, up to
+    /// the 10 s connect timeout cold), so the peek loop only calls it from a thread.
+    pub fn snapshot(&self) -> io::Result<Snapshot> {
+        match self {
+            Owner::Local => herdr::snapshot(),
+            Owner::Machine(m) => {
+                let output = herdr_cli().args(["--machine", &m.id, "api", "snapshot"]).output()?;
+                if !output.status.success() {
+                    return Err(io::Error::other(cli_failure(&output)));
+                }
+                parse_api_snapshot(&output.stdout, self)
+            }
+        }
+    }
+
+    /// Moves focus to `pane_id` on this server. For a machine this changes that server's
+    /// focus only. herdr's `--machine` commands focus a pane by id only through
+    /// `agent focus`, so a plain shell on a machine cannot be jumped to.
+    pub fn focus(&self, pane_id: &str) -> io::Result<()> {
+        match self {
+            Owner::Local => herdr::call("pane.focus", json!({"pane_id": pane_id})).map(drop),
+            Owner::Machine(m) => {
+                let output = herdr_cli().args(["--machine", &m.id, "agent", "focus", pane_id]).output()?;
+                match api_error(&output.stdout) {
+                    _ if output.status.success() => Ok(()),
+                    Some((code, _)) if code == "agent_not_found" => {
+                        Err(io::Error::other("jump needs an agent pane"))
+                    }
+                    _ => Err(io::Error::other(cli_failure(&output))),
+                }
+            }
+        }
+    }
+
+    /// The program and arguments that stream `terminal.frame` NDJSON for `pane_id`.
+    pub fn observe_command(&self, pane_id: &str, cols: u16, rows: u16) -> Command {
+        let argv = match self {
+            Owner::Local => {
+                let mut argv = vec![herdr_bin()];
+                argv.extend(observe_args(pane_id, cols, rows));
+                argv
+            }
+            Owner::Machine(m) => remote_observe_argv(m, &remote_herdr(m), pane_id, cols, rows),
+        };
+        let mut command = Command::new(&argv[0]);
+        command.args(&argv[1..]);
+        command
+    }
+}
+
+/// A source's address: `w1:p3` for Local, `w1:p3@gpu` for a machine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceKey {
+    /// Machine id, or the id or label a user typed in `PIP_SOURCE`; `None` is Local.
+    pub machine: Option<String>,
+    pub pane_id: String,
+}
+
+impl fmt::Display for SourceKey {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match &self.machine {
+            None => write!(f, "{}", self.pane_id),
+            Some(machine) => write!(f, "{}@{machine}", self.pane_id),
+        }
+    }
+}
+
+impl FromStr for SourceKey {
+    type Err = io::Error;
+
+    /// Splits on the first `@`: pane ids never contain one, machine labels might.
+    fn from_str(s: &str) -> io::Result<Self> {
+        let (pane_id, machine) = match s.split_once('@') {
+            Some((pane_id, machine)) => (pane_id, Some(machine)),
+            None => (s, None),
+        };
+        if pane_id.is_empty() || machine == Some("") {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("bad source {s:?}")));
+        }
+        Ok(SourceKey { machine: machine.map(str::to_string), pane_id: pane_id.to_string() })
+    }
+}
+
+/// The enabled machines this server's herdr knows, in catalog order. Empty when the list
+/// fails or the herdr has no `machine` command, so the peek then works as it did before.
+pub fn catalog() -> Vec<Arc<Machine>> {
+    match herdr_cli().args(["machine", "list", "--json"]).output() {
+        Ok(output) if output.status.success() => parse_machine_list(&output.stdout),
+        _ => Vec::new(),
+    }
+}
+
+/// The owner a key names. A machine may be named by id or label.
+pub fn resolve(key: &SourceKey, catalog: &[Arc<Machine>]) -> io::Result<Owner> {
+    let Some(name) = &key.machine else { return Ok(Owner::Local) };
+    catalog
+        .iter()
+        .find(|m| &m.id == name || &m.label == name)
+        .map(|m| Owner::Machine(Arc::clone(m)))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("machine {name} not found")))
+}
+
+fn parse_machine_list(json: &[u8]) -> Vec<Arc<Machine>> {
+    let Ok(Value::Array(rows)) = serde_json::from_slice::<Value>(json) else { return Vec::new() };
+    rows.iter()
+        .filter(|row| row["enabled"].as_bool().unwrap_or(true))
+        .filter_map(|row| {
+            let id = row["id"].as_str().filter(|id| !id.is_empty())?;
+            let target = row["target"].as_str().filter(|target| !target.is_empty())?;
+            Some(Arc::new(Machine {
+                id: id.to_string(),
+                label: row["label"].as_str().filter(|l| !l.is_empty()).unwrap_or(id).to_string(),
+                target: target.to_string(),
+                session: row["session"].as_str().unwrap_or("default").to_string(),
+            }))
+        })
+        .collect()
+}
+
+fn parse_api_snapshot(stdout: &[u8], owner: &Owner) -> io::Result<Snapshot> {
+    let response: Value = serde_json::from_slice(stdout)?;
+    if let Some((_, message)) = api_error(stdout) {
+        return Err(io::Error::other(message));
+    }
+    herdr::parse_snapshot(&response["result"]["snapshot"], owner)
+        .ok_or_else(|| io::Error::other("api snapshot: unexpected shape"))
+}
+
+/// `(code, message)` of the `{"error": ...}` a `--machine` command prints on stdout.
+fn api_error(stdout: &[u8]) -> Option<(String, String)> {
+    let response: Value = serde_json::from_slice(stdout).ok()?;
+    let error = response.get("error")?;
+    let code = error["code"].as_str().unwrap_or("error").to_string();
+    let message = error["message"].as_str().filter(|m| !m.is_empty()).map_or_else(|| code.clone(), str::to_string);
+    Some((code, message))
+}
+
+/// Why a herdr CLI call failed, in one line. API errors arrive as JSON on stdout; usage
+/// and ssh errors as text on stderr.
+fn cli_failure(output: &Output) -> String {
+    api_error(&output.stdout)
+        .map(|(_, message)| message)
+        .or_else(|| first_line(&output.stderr))
+        .unwrap_or_else(|| "failed".to_string())
+}
+
+/// The first non-empty line of a child's stderr.
+pub fn first_line(stderr: &[u8]) -> Option<String> {
+    String::from_utf8_lossy(stderr).lines().map(str::trim).find(|line| !line.is_empty()).map(str::to_string)
+}
+
+fn observe_args(pane_id: &str, cols: u16, rows: u16) -> Vec<String> {
+    ["terminal", "session", "observe", pane_id, "--cols", &cols.to_string(), "--rows", &rows.to_string()]
+        .map(str::to_string)
+        .to_vec()
+}
+
+/// `herdr --machine` refuses `observe`, so the stream runs over plain ssh. BatchMode turns
+/// a password prompt into a failure instead of a hang in a float that takes no input; the
+/// keepalive detects a dead link, which `-T` alone does not.
+fn remote_observe_argv(m: &Machine, remote_herdr: &str, pane_id: &str, cols: u16, rows: u16) -> Vec<String> {
+    let mut observe = vec![sh_quote(remote_herdr)];
+    if m.session != "default" {
+        observe.extend([sh_quote("--session"), sh_quote(&m.session)]);
+    }
+    observe.extend(observe_args(pane_id, cols, rows).iter().map(|arg| sh_quote(arg)));
+    // An observer on an idle pane outlives a dropped ssh, so a watcher on ssh's stdin kills
+    // it; `wait` ends the session when the observer exits by itself. A background job's
+    // stdin is /dev/null, hence fd 3. `sh -c` because the login shell may not be POSIX.
+    let script = format!(
+        "exec 3<&0; {} </dev/null 3<&- & o=$!; {{ cat <&3; kill $o; }} >/dev/null 2>&1 & exec 3<&-; wait $o",
+        observe.join(" ")
+    );
+    let mut argv: Vec<String> = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]
+        .into_iter()
+        .chain(["-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=2", "-T", "--"])
+        .map(str::to_string)
+        .collect();
+    argv.extend([m.target.clone(), format!("sh -c {}", sh_quote(&script))]);
+    argv
+}
+
+/// One word for a POSIX shell, whatever `s` holds.
+fn sh_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', r"'\''"))
+}
+
+/// The herdr executable on `m`: the path herdr itself resolved and cached in its private
+/// ssh-metadata file, else `herdr` on the remote PATH, which a non-interactive ssh shell
+/// often lacks.
+fn remote_herdr(m: &Machine) -> String {
+    let path = state::state_home().map(|home| home.join("herdr/client/ssh-metadata").join(format!("{}.json", m.id)));
+    path.and_then(|path| std::fs::read(path).ok())
+        .and_then(|json| cached_executable(&json, m))
+        .unwrap_or_else(|| "herdr".to_string())
+}
+
+/// herdr trusts a cached path only for the target and session it was resolved for.
+fn cached_executable(json: &[u8], m: &Machine) -> Option<String> {
+    let cached: Value = serde_json::from_slice(json).ok()?;
+    if cached["target"] != m.target.as_str() || cached["session"] != m.session.as_str() {
+        return None;
+    }
+    cached["metadata"]["executable"].as_str().filter(|path| !path.is_empty()).map(str::to_string)
+}
+
+fn herdr_bin() -> String {
+    std::env::var("HERDR_BIN_PATH").unwrap_or_else(|_| "herdr".to_string())
+}
+
+fn herdr_cli() -> Command {
+    let mut command = Command::new(herdr_bin());
+    command.stdin(Stdio::null());
+    command
+}
+
+#[cfg(test)]
+pub fn test_machine(id: &str, label: &str) -> Arc<Machine> {
+    Arc::new(Machine { id: id.into(), label: label.into(), target: label.into(), session: "default".into() })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::ExitStatus;
+
+    fn machine(session: &str) -> Machine {
+        Machine { id: "a8d8".into(), label: "linuxpc".into(), target: "buildhost1".into(), session: session.into() }
+    }
+
+    #[test]
+    fn source_key_round_trips_local_and_machine() {
+        let local: SourceKey = "w1:p3".parse().unwrap();
+        assert_eq!(local, SourceKey { machine: None, pane_id: "w1:p3".into() });
+        let remote: SourceKey = "w1:p3@gpu".parse().unwrap();
+        assert_eq!(remote.machine.as_deref(), Some("gpu"));
+        assert_eq!(remote.pane_id, "w1:p3");
+        assert_eq!(local.to_string(), "w1:p3");
+        assert_eq!(remote.to_string(), "w1:p3@gpu");
+        assert_eq!("w1:p3@me@host".parse::<SourceKey>().unwrap().machine.as_deref(), Some("me@host"));
+        assert!("@gpu".parse::<SourceKey>().is_err());
+        assert!("w1:p3@".parse::<SourceKey>().is_err());
+        assert!("".parse::<SourceKey>().is_err());
+    }
+
+    #[test]
+    fn machine_list_keeps_enabled_rows_and_defaults_label_and_session() {
+        let json = br#"[
+            {"id":"af84","label":"gpu","target":"gpu","session":"default","enabled":true,"selected":false},
+            {"id":"off","label":"old","target":"old","session":"default","enabled":false},
+            {"id":"a8d8","label":"","target":"buildhost1","enabled":true},
+            {"id":"","label":"broken","target":"x","enabled":true},
+            {"id":"nt","label":"no-target","enabled":true}
+        ]"#;
+        let machines = parse_machine_list(json);
+        assert_eq!(machines.len(), 2);
+        assert_eq!(*machines[0], Machine { id: "af84".into(), label: "gpu".into(), target: "gpu".into(), session: "default".into() });
+        assert_eq!(*machines[1], Machine { id: "a8d8".into(), label: "a8d8".into(), target: "buildhost1".into(), session: "default".into() });
+        assert!(parse_machine_list(b"not json").is_empty());
+    }
+
+    #[test]
+    fn resolve_accepts_id_or_label_and_names_a_missing_machine() {
+        let catalog = vec![Arc::new(machine("default"))];
+        let by = |name: &str| resolve(&SourceKey { machine: Some(name.into()), pane_id: "w1:p1".into() }, &catalog);
+        assert_eq!(by("a8d8").unwrap(), Owner::Machine(Arc::clone(&catalog[0])));
+        assert_eq!(by("linuxpc").unwrap(), Owner::Machine(Arc::clone(&catalog[0])));
+        assert_eq!(by("gpu").unwrap_err().to_string(), "machine gpu not found");
+        assert_eq!(resolve(&"w1:p1".parse().unwrap(), &catalog).unwrap(), Owner::Local);
+    }
+
+    #[test]
+    fn api_snapshot_unwraps_result_and_tags_owner() {
+        let owner = Owner::Machine(Arc::new(machine("default")));
+        let stdout = json!({"id": "cli", "result": {"type": "snapshot", "snapshot": {
+            "focused_pane_id": "w1:p1",
+            "focused_tab_id": "w1:t1",
+            "workspaces": [], "tabs": [], "agents": [],
+            "layouts": [{"tab_id": "w1:t1", "area": {"width": 100, "height": 40},
+                         "panes": [{"pane_id": "w1:p1", "rect": {"width": 100, "height": 40}}]}],
+            "panes": [{"pane_id": "w1:p1", "workspace_id": "w1", "tab_id": "w1:t1"}]
+        }}})
+        .to_string();
+        let snap = parse_api_snapshot(stdout.as_bytes(), &owner).unwrap();
+        assert_eq!(snap.sources.len(), 1);
+        assert_eq!(snap.sources[0].owner, owner);
+        assert_eq!(snap.sources[0].key().to_string(), "w1:p1@a8d8");
+    }
+
+    #[test]
+    fn failures_name_the_api_error_or_the_first_stderr_line() {
+        let output = |code: i32, stdout: &str, stderr: &str| Output {
+            status: ExitStatus::from_raw(code << 8),
+            stdout: stdout.as_bytes().to_vec(),
+            stderr: stderr.as_bytes().to_vec(),
+        };
+        let api = r#"{"error":{"code":"agent_not_found","message":"agent target w9:p9 not found"},"id":"cli"}"#;
+        assert_eq!(cli_failure(&output(1, api, "")), "agent target w9:p9 not found");
+        assert_eq!(api_error(api.as_bytes()).unwrap().0, "agent_not_found");
+        let ssh = "\nssh: connect to host 192.0.2.1 port 22: Operation timed out\nmore\n";
+        assert_eq!(cli_failure(&output(255, "", ssh)), "ssh: connect to host 192.0.2.1 port 22: Operation timed out");
+        assert_eq!(cli_failure(&output(1, "", "")), "failed");
+        let refused = parse_api_snapshot(api.as_bytes(), &Owner::Local).err().unwrap();
+        assert_eq!(refused.to_string(), "agent target w9:p9 not found");
+    }
+
+    #[test]
+    fn remote_observe_runs_a_quoted_stdin_watched_script_over_batch_ssh() {
+        let argv = remote_observe_argv(&machine("default"), "/home/me/.local/bin/herdr", "w1:p1", 100, 40);
+        assert_eq!(
+            argv[..12],
+            ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15", "-o",
+             "ServerAliveCountMax=2", "-T", "--", "buildhost1"]
+        );
+        assert_eq!(argv.len(), 13);
+        let script = "exec 3<&0; '/home/me/.local/bin/herdr' 'terminal' 'session' 'observe' 'w1:p1' '--cols' '100' \
+                      '--rows' '40' </dev/null 3<&- & o=$!; { cat <&3; kill $o; } >/dev/null 2>&1 & exec 3<&-; wait $o";
+        assert_eq!(argv[12], format!("sh -c {}", sh_quote(script)));
+    }
+
+    #[test]
+    fn remote_observe_passes_session_only_when_not_default() {
+        let script = |observe: &str| {
+            let script = format!(
+                "exec 3<&0; {observe} 'terminal' 'session' 'observe' 'w1:p1' '--cols' '80' '--rows' '24' </dev/null \
+                 3<&- & o=$!; {{ cat <&3; kill $o; }} >/dev/null 2>&1 & exec 3<&-; wait $o"
+            );
+            format!("sh -c {}", sh_quote(&script))
+        };
+        let argv = remote_observe_argv(&machine("work's"), "herdr", "w1:p1", 80, 24);
+        assert_eq!(argv[12], script(r"'herdr' '--session' 'work'\''s'"));
+        let argv = remote_observe_argv(&machine("default"), "herdr", "w1:p1", 80, 24);
+        assert_eq!(argv[12], script("'herdr'"));
+    }
+
+    #[test]
+    fn sh_quote_survives_a_round_trip_through_sh() {
+        for word in ["plain", "it's", "a b", "$HOME", "`x`", "'\\'"] {
+            let out = std::process::Command::new("sh").args(["-c", &format!("printf %s {}", sh_quote(word))]).output();
+            assert_eq!(String::from_utf8(out.unwrap().stdout).unwrap(), word);
+        }
+    }
+
+    #[test]
+    fn cached_executable_requires_matching_target_and_session() {
+        let m = machine("default");
+        let file = |target: &str, session: &str| {
+            json!({"version": 1, "target": target, "session": session,
+                   "metadata": {"os": "linux", "executable": "/home/me/.local/bin/herdr"}})
+            .to_string()
+        };
+        assert_eq!(cached_executable(file("buildhost1", "default").as_bytes(), &m).as_deref(), Some("/home/me/.local/bin/herdr"));
+        assert_eq!(cached_executable(file("other", "default").as_bytes(), &m), None);
+        assert_eq!(cached_executable(file("buildhost1", "work").as_bytes(), &m), None);
+        assert_eq!(cached_executable(b"{", &m), None);
+    }
+}
