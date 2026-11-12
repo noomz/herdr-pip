@@ -130,9 +130,8 @@ fn peek() -> io::Result<()> {
         raster = Some(loaded);
         notice = font_error.or(notice);
     }
-    let mut next_check = Instant::now() + if let View::Mirror { source, .. } = &view { source_check(source) } else { SOURCE_CHECK };
-    // A size check posts exactly one note; at most one is in flight.
-    let mut sizing = false;
+    let first_check = Instant::now() + if let View::Mirror { source, .. } = &view { source_check(source) } else { SOURCE_CHECK };
+    let mut size_check = SizeCheck { next: first_check, in_flight: None };
     let mut scale = scale::load();
     let mut mode = MirrorMode::load();
     loop {
@@ -142,10 +141,7 @@ fn peek() -> io::Result<()> {
                     picker.merge(&machine, result);
                 }
                 (Note::Sized { key, current }, View::Mirror { source, observer }) => {
-                    sizing = false;
-                    next_check = Instant::now() + source_check(source);
-                    let resized = current.filter(|c| key == source.key() && (c.cols, c.rows) != (source.cols, source.rows));
-                    if let Some(resized) = resized {
+                    if let Some(resized) = size_check.landed(Some(source), &key, current, Instant::now()) {
                         match observe(&resized) {
                             Ok(resized_observer) => {
                                 *observer = resized_observer;
@@ -156,7 +152,9 @@ fn peek() -> io::Result<()> {
                         }
                     }
                 }
-                (Note::Sized { .. }, _) => sizing = false,
+                (Note::Sized { key, current }, View::Picker(_)) => {
+                    size_check.landed(None, &key, current, Instant::now());
+                }
                 (Note::Jumped { key, result }, View::Mirror { source, .. }) if key == source.key() => match result {
                     Ok(()) if float_id.is_none() && source.owner == Owner::Local => return Ok(()),
                     Ok(()) => notice = jumped_notice(source),
@@ -174,9 +172,9 @@ fn peek() -> io::Result<()> {
                     screen.invalidate();
                     continue;
                 }
-                if !sizing && Instant::now() >= next_check {
+                if size_check.due(source, Instant::now()) {
                     inbox.check_size(source);
-                    sizing = true;
+                    size_check.in_flight = Some(source.key());
                 }
                 let framed = observer.mirror.lock().unwrap().framed;
                 let shown = notice.as_deref().or((!framed).then_some("connecting"));
@@ -200,7 +198,7 @@ fn peek() -> io::Result<()> {
         let event = event::read()?;
         if let Event::Resize(..) = event {
             screen.invalidate();
-            next_check = Instant::now();
+            size_check.next = Instant::now();
         }
         let action = match &mut view {
             View::Mirror { .. } => mirror_action(&event)?,
@@ -264,7 +262,7 @@ fn peek() -> io::Result<()> {
                     let retargeted = herdr::retarget_float(float_id, source.hide_rule(), json!(width), json!(height));
                     notice = retargeted.err().map(|err| err.to_string());
                 }
-                next_check = Instant::now() + source_check(&source);
+                size_check.next = Instant::now() + source_check(&source);
                 view = mirror;
                 screen.invalidate();
             }
@@ -292,6 +290,31 @@ fn observe(source: &Source) -> io::Result<Observer> {
         .observe_command(&source.pane_id, source.cols, source.rows)
         .and_then(|command| Observer::spawn(command, source.cols, source.rows))
         .map_err(|err| io::Error::new(err.kind(), labelled(source, err.to_string())))
+}
+
+/// Re-reads of the shown source's size: at most one in flight per shown source, so a slow
+/// read for a machine's source neither blocks nor is mistaken for a check of the next one.
+struct SizeCheck {
+    next: Instant,
+    /// The source whose check has not reported yet.
+    in_flight: Option<SourceKey>,
+}
+
+impl SizeCheck {
+    fn due(&self, shown: &Source, now: Instant) -> bool {
+        now >= self.next && self.in_flight != Some(shown.key())
+    }
+
+    /// Settles the check for `key`. Only a check of the `shown` source schedules the next
+    /// one, and returns the source at its new size when that changed.
+    fn landed(&mut self, shown: Option<&Source>, key: &SourceKey, current: Option<Source>, now: Instant) -> Option<Source> {
+        if self.in_flight.as_ref() == Some(key) {
+            self.in_flight = None;
+        }
+        let shown = shown.filter(|s| &s.key() == key)?;
+        self.next = now + source_check(shown);
+        current.filter(|c| (c.cols, c.rows) != (shown.cols, shown.rows))
+    }
 }
 
 fn source_check(source: &Source) -> Duration {
@@ -619,6 +642,24 @@ mod tests {
 
     fn source(cols: u16, rows: u16) -> Source {
         Source { owner: machine::Owner::Local, pane_id: "w1:p1".into(), name: "ws/tab/pane".into(), status: None, state_change_seq: 0, cols, rows }
+    }
+
+    #[test]
+    fn a_size_note_applies_only_to_the_shown_source() {
+        let now = Instant::now();
+        let remote = Source { owner: Owner::Machine(machine::test_machine("af84", "gpu")), ..source(80, 24) };
+        let local = source(80, 24);
+        let mut check = SizeCheck { next: now, in_flight: Some(remote.key()) };
+        assert!(check.due(&local, now), "a hung check of the previous source holds up the shown one");
+        check.in_flight = Some(local.key());
+        assert!(!check.due(&local, now), "two checks of one source in flight");
+        let later = now + Duration::from_secs(1);
+        assert_eq!(check.landed(Some(&local), &remote.key(), Some(source(100, 30)), later), None);
+        assert_eq!(check.in_flight, Some(local.key()), "the previous source's note settled the shown one's check");
+        assert_eq!(check.next, now);
+        assert_eq!(check.landed(Some(&local), &local.key(), Some(source(100, 30)), later), Some(source(100, 30)));
+        assert_eq!((check.in_flight.clone(), check.next), (None, later + SOURCE_CHECK));
+        assert_eq!(check.landed(Some(&local), &local.key(), Some(source(80, 24)), later), None);
     }
 
     #[test]
