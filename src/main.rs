@@ -11,7 +11,7 @@ use crossterm::event::{self, Event, KeyCode, MouseButton, MouseEventKind};
 use crossterm::terminal;
 use herdr::Source;
 use kitty::Images;
-use mirror::{Mirror, Observer};
+use mirror::{Ended, Mirror, Observer};
 use picker::Picker;
 use raster::Raster;
 use serde_json::{json, Map, Value};
@@ -101,8 +101,9 @@ fn peek() -> io::Result<()> {
     loop {
         match &mut view {
             View::Mirror { source, observer } => {
-                if observer.mirror.lock().unwrap().closed {
-                    notice = Some("source closed".to_string());
+                let ended = observer.mirror.lock().unwrap().ended.clone();
+                if let Some(ended) = ended {
+                    notice = Some(ended_notice(source, ended));
                     view = show_picker(float_id.as_deref(), own_pane.as_deref())?;
                     screen.invalidate();
                     continue;
@@ -110,12 +111,14 @@ fn peek() -> io::Result<()> {
                 if source_checked.elapsed() >= SOURCE_CHECK {
                     source_checked = Instant::now();
                     if let Some(resized) = resized_source(source) {
-                        *observer = Observer::spawn(&resized.pane_id, resized.cols, resized.rows)?;
+                        *observer = observe(&resized)?;
                         *source = resized;
                         screen.invalidate();
                     }
                 }
-                screen.paint_top_row(&top_row_text(source, notice.as_deref()))?;
+                let framed = observer.mirror.lock().unwrap().framed;
+                let shown = notice.as_deref().or((!framed).then_some("connecting"));
+                screen.paint_top_row(&top_row_text(source, shown))?;
                 match (&mut raster, mode) {
                     (Some(raster), MirrorMode::Image) => screen.paint_image(&observer.mirror, raster)?,
                     _ => screen.paint_mirror(&observer.mirror)?,
@@ -216,8 +219,21 @@ enum View {
 
 impl View {
     fn mirror(source: Source) -> io::Result<Self> {
-        let observer = Observer::spawn(&source.pane_id, source.cols, source.rows)?;
+        let observer = observe(&source)?;
         Ok(View::Mirror { source, observer })
+    }
+}
+
+fn observe(source: &Source) -> io::Result<Observer> {
+    Observer::spawn(source.owner.observe_command(&source.pane_id, source.cols, source.rows), source.cols, source.rows)
+}
+
+/// Why the mirror went back to the picker.
+fn ended_notice(source: &Source, ended: Ended) -> String {
+    match (ended, source.owner.label()) {
+        (Ended::Closed, _) => "source closed".to_string(),
+        (Ended::Lost(why), Some(label)) => format!("{label}: connection lost: {why}"),
+        (Ended::Lost(why), None) => format!("mirror stopped: {why}"),
     }
 }
 
