@@ -185,8 +185,21 @@ fn api_error(stdout: &[u8]) -> Option<(String, String)> {
 fn cli_failure(output: &Output) -> String {
     api_error(&output.stdout)
         .map(|(_, message)| message)
-        .or_else(|| first_line(&output.stderr))
+        .or_else(|| first_line(&output.stderr).map(|line| unwrap_debug_error(&line)))
         .unwrap_or_else(|| "failed".to_string())
+}
+
+/// herdr prints a failed `--machine` connection as a Rust debug value,
+/// `Error: Custom { kind: Other, error: "machine 'gpu': <reason>" }`. The caller already
+/// names the machine, so only the reason is kept.
+fn unwrap_debug_error(line: &str) -> String {
+    let message = line
+        .strip_prefix("Error: Custom {")
+        .and_then(|rest| rest.split_once("error: \""))
+        .and_then(|(_, message)| message.strip_suffix("\" }"))
+        .unwrap_or(line);
+    let reason = message.strip_prefix("machine '").and_then(|rest| rest.split_once("': ")).map(|(_, reason)| reason);
+    reason.unwrap_or(message).to_string()
 }
 
 /// The first non-empty line of a child's stderr.
@@ -346,6 +359,12 @@ mod tests {
         let ssh = "\nssh: connect to host 192.0.2.1 port 22: Operation timed out\nmore\n";
         assert_eq!(cli_failure(&output(255, "", ssh)), "ssh: connect to host 192.0.2.1 port 22: Operation timed out");
         assert_eq!(cli_failure(&output(1, "", "")), "failed");
+        let wrapped = "Error: Custom { kind: Other, error: \"machine 'deadhost': remote platform detection failed: ssh: \
+                       connect to host 192.0.2.1 port 22: Operation timed out\" }";
+        assert_eq!(
+            cli_failure(&output(1, "", wrapped)),
+            "remote platform detection failed: ssh: connect to host 192.0.2.1 port 22: Operation timed out"
+        );
         let refused = parse_api_snapshot(api.as_bytes(), &Owner::Local).err().unwrap();
         assert_eq!(refused.to_string(), "agent target w9:p9 not found");
     }
