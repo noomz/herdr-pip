@@ -87,6 +87,8 @@ pub fn open_peek(
         let params = open_params(&plugin_id, placement, width.clone(), height.clone(), env.clone());
         call("plugin.pane.open", params).map(drop)
     };
+    // Fork builds before float focus reject `focus` on a float; the modal popup still
+    // takes typing, which an unfocused picker float would not.
     open(float_placement(source)).or_else(|_| open(Placement::Popup))
 }
 
@@ -105,10 +107,13 @@ fn open_params(
         "height": height,
         "env": env,
     });
-    if let Placement::Float { hide_while_focused, .. } = placement {
+    if let Placement::Float { hide_while_focused, focus } = placement {
         params["placement"] = json!("float");
         if let Some(pane_id) = hide_while_focused {
             params["hide_while_focused"] = json!(pane_id);
+        }
+        if focus {
+            params["focus"] = json!(true);
         }
     }
     params
