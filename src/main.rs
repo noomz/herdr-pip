@@ -1,3 +1,4 @@
+mod fleet;
 mod herdr;
 mod kitty;
 mod machine;
@@ -9,7 +10,9 @@ mod state;
 
 use crossterm::event::{self, Event, KeyCode, MouseButton, MouseEventKind};
 use crossterm::terminal;
+use fleet::{Inbox, Note};
 use herdr::Source;
+use machine::Owner;
 use kitty::Images;
 use mirror::{Ended, Mirror, Observer};
 use picker::Picker;
@@ -29,6 +32,8 @@ const TEXT_TICK: Duration = Duration::from_millis(100);
 const PROBE_TIMEOUT: Duration = Duration::from_millis(300);
 /// How often a float peek re-reads its source's size; the source can be resized beside it.
 const SOURCE_CHECK: Duration = Duration::from_secs(2);
+/// The same for a machine's source, where each read is an ssh exec.
+const MACHINE_SOURCE_CHECK: Duration = Duration::from_secs(10);
 /// Picker size in percent of the pane surface.
 const PICKER_WIDTH: &str = "60%";
 const PICKER_HEIGHT: &str = "50%";
@@ -83,9 +88,10 @@ fn peek() -> io::Result<()> {
     // A float stays open across a jump and switches between picker and mirror in place.
     let float_id = std::env::var("HERDR_FLOAT_ID").ok();
     let own_pane = std::env::var("HERDR_PANE_ID").ok();
+    let mut inbox = Inbox::new();
     let mut view = match std::env::var("PIP_SOURCE") {
         Ok(id) if !id.is_empty() => View::mirror(find_source(&herdr::snapshot()?.sources, &id)?.clone())?,
-        _ => View::Picker(Picker::new(&herdr::snapshot()?, own_pane.as_deref())),
+        _ => picker(own_pane.as_deref(), &mut inbox)?,
     };
     let mut screen = Screen::enter()?;
     let mut notice = None;
@@ -95,26 +101,48 @@ fn peek() -> io::Result<()> {
         raster = Some(loaded);
         notice = font_error;
     }
-    let mut source_checked = Instant::now();
+    let mut next_check = Instant::now() + SOURCE_CHECK;
+    // A size check posts exactly one note; at most one is in flight.
+    let mut sizing = false;
     let mut scale = scale::load();
     let mut mode = MirrorMode::load();
     loop {
+        for note in inbox.drain() {
+            match (note, &mut view) {
+                (Note::Sources { round, machine, result }, View::Picker(picker)) if round == picker.round => {
+                    picker.merge(&machine, result);
+                }
+                (Note::Sized { key, current }, View::Mirror { source, observer }) => {
+                    sizing = false;
+                    next_check = Instant::now() + source_check(source);
+                    let resized = current.filter(|c| key == source.key() && (c.cols, c.rows) != (source.cols, source.rows));
+                    if let Some(resized) = resized {
+                        *observer = observe(&resized)?;
+                        *source = resized;
+                        screen.invalidate();
+                    }
+                }
+                (Note::Sized { .. }, _) => sizing = false,
+                (Note::Jumped { key, result }, View::Mirror { source, .. }) if key == source.key() => match result {
+                    Ok(()) if float_id.is_none() && source.owner == Owner::Local => return Ok(()),
+                    Ok(()) => notice = jumped_notice(source),
+                    Err(why) => notice = Some(labelled(source, why)),
+                },
+                _ => {}
+            }
+        }
         match &mut view {
             View::Mirror { source, observer } => {
                 let ended = observer.mirror.lock().unwrap().ended.clone();
                 if let Some(ended) = ended {
                     notice = Some(ended_notice(source, ended));
-                    view = show_picker(float_id.as_deref(), own_pane.as_deref())?;
+                    view = show_picker(float_id.as_deref(), own_pane.as_deref(), &mut inbox)?;
                     screen.invalidate();
                     continue;
                 }
-                if source_checked.elapsed() >= SOURCE_CHECK {
-                    source_checked = Instant::now();
-                    if let Some(resized) = resized_source(source) {
-                        *observer = observe(&resized)?;
-                        *source = resized;
-                        screen.invalidate();
-                    }
+                if !sizing && Instant::now() >= next_check {
+                    inbox.check_size(source);
+                    sizing = true;
                 }
                 let framed = observer.mirror.lock().unwrap().framed;
                 let shown = notice.as_deref().or((!framed).then_some("connecting"));
@@ -138,8 +166,7 @@ fn peek() -> io::Result<()> {
         let event = event::read()?;
         if let Event::Resize(..) = event {
             screen.invalidate();
-            // Re-read the source size on the next tick.
-            source_checked -= SOURCE_CHECK;
+            next_check = Instant::now();
         }
         let action = match &mut view {
             View::Mirror { .. } => mirror_action(&event)?,
@@ -150,11 +177,8 @@ fn peek() -> io::Result<()> {
             Action::Close => return Ok(()),
             Action::Jump => {
                 let View::Mirror { source, .. } = &view else { continue };
-                match source.owner.focus(&source.pane_id) {
-                    Ok(()) if float_id.is_none() => return Ok(()),
-                    Ok(()) => notice = None,
-                    Err(err) => notice = Some(err.to_string()),
-                }
+                notice = source.owner.label().map(|label| format!("focusing on {label}…"));
+                inbox.jump(source);
             }
             Action::Scale(change) => {
                 let View::Mirror { source, .. } = &view else { continue };
@@ -187,24 +211,20 @@ fn peek() -> io::Result<()> {
             }
             Action::Pick => {
                 notice = None;
-                view = show_picker(float_id.as_deref(), own_pane.as_deref())?;
+                view = show_picker(float_id.as_deref(), own_pane.as_deref(), &mut inbox)?;
                 screen.invalidate();
             }
-            Action::Peek(pane_id) => {
-                let snap = herdr::snapshot()?;
-                let Ok(source) = find_source(&snap.sources, &pane_id) else {
-                    notice = Some("pane closed".to_string());
-                    continue;
-                };
+            // The picker's copy of the source, not a fresh read: a machine's read would block
+            // the loop, and a pane closed since then reports itself as `source closed`.
+            Action::Peek(source) => {
                 notice = None;
                 if let Some(float_id) = &float_id {
-                    let (width, height) = ratio_size(source, snap.area, scale);
-                    let retargeted =
-                        herdr::retarget_float(float_id, source.hide_rule(), json!(width), json!(height));
+                    let (width, height) = ratio_size(&source, herdr::snapshot()?.area, scale);
+                    let retargeted = herdr::retarget_float(float_id, source.hide_rule(), json!(width), json!(height));
                     notice = retargeted.err().map(|err| err.to_string());
                 }
-                view = View::mirror(source.clone())?;
-                source_checked = Instant::now();
+                next_check = Instant::now() + source_check(&source);
+                view = View::mirror(source)?;
                 screen.invalidate();
             }
         }
@@ -228,6 +248,24 @@ fn observe(source: &Source) -> io::Result<Observer> {
     Observer::spawn(source.owner.observe_command(&source.pane_id, source.cols, source.rows), source.cols, source.rows)
 }
 
+fn source_check(source: &Source) -> Duration {
+    if source.owner == Owner::Local { SOURCE_CHECK } else { MACHINE_SOURCE_CHECK }
+}
+
+/// `gpu: why` for a machine's source, `why` for a Local one.
+fn labelled(source: &Source, why: String) -> String {
+    match source.owner.label() {
+        Some(label) => format!("{label}: {why}"),
+        None => why,
+    }
+}
+
+/// herdr cannot switch which machine the client shows, so a jump on a machine moves that
+/// machine's focus and the peek says where to look.
+fn jumped_notice(source: &Source) -> Option<String> {
+    source.owner.label().map(|label| format!("focused on {label} · select {label} to see it"))
+}
+
 /// Why the mirror went back to the picker.
 fn ended_notice(source: &Source, ended: Ended) -> String {
     match (ended, source.owner.label()) {
@@ -238,11 +276,18 @@ fn ended_notice(source: &Source, ended: Ended) -> String {
 }
 
 /// A fresh picker; a float also drops its hide rule and returns to picker size.
-fn show_picker(float_id: Option<&str>, own_pane: Option<&str>) -> io::Result<View> {
+fn show_picker(float_id: Option<&str>, own_pane: Option<&str>, inbox: &mut Inbox) -> io::Result<View> {
     if let Some(float_id) = float_id {
         herdr::retarget_float(float_id, None, json!(PICKER_WIDTH), json!(PICKER_HEIGHT))?;
     }
-    Ok(View::Picker(Picker::new(&herdr::snapshot()?, own_pane)))
+    picker(own_pane, inbox)
+}
+
+/// Local rows now; each saved machine's rows arrive through `inbox`.
+fn picker(own_pane: Option<&str>, inbox: &mut Inbox) -> io::Result<View> {
+    let machines = machine::catalog();
+    let round = inbox.gather(&machines);
+    Ok(View::Picker(Picker::new(&herdr::snapshot()?, own_pane, round, machines)))
 }
 
 enum Action {
@@ -252,7 +297,7 @@ enum Action {
     /// Back to the picker.
     Pick,
     /// Show this pane in the mirror.
-    Peek(String),
+    Peek(Source),
     /// Resize the mirror and remember the new scale.
     Scale(scale::Change),
     /// Switch between the image and text mirror and remember the choice.
@@ -319,7 +364,7 @@ fn mirror_action(event: &Event) -> io::Result<Action> {
 /// Picker keys: typing filters; with an empty filter `j`/`k` move and `q` closes.
 /// Esc clears the filter, then closes. Enter or a click on a row peeks; the wheel moves.
 fn picker_action(picker: &mut Picker, event: &Event) -> io::Result<Action> {
-    let peek = |source: Option<&Source>| source.map_or(Action::None, |s| Action::Peek(s.pane_id.clone()));
+    let peek = |source: Option<&Source>| source.map_or(Action::None, |s| Action::Peek(s.clone()));
     Ok(match event {
         Event::Key(key) => match key.code {
             KeyCode::Esc if !picker.filter.is_empty() => {
@@ -374,13 +419,6 @@ fn picker_action(picker: &mut Picker, event: &Event) -> io::Result<Action> {
         },
         _ => Action::None,
     })
-}
-
-/// The source with its current size, when that differs from `source`'s.
-fn resized_source(source: &Source) -> Option<Source> {
-    let snap = herdr::snapshot().ok()?;
-    let current = find_source(&snap.sources, &source.pane_id).ok()?;
-    ((current.cols, current.rows) != (source.cols, source.rows)).then(|| current.clone())
 }
 
 fn top_row_text(source: &Source, notice: Option<&str>) -> String {
