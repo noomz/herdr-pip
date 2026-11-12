@@ -89,6 +89,45 @@ source pane.
 - If the source pane closes, the peek goes back to the picker with
   `source closed`.
 
+### Panes on other machines
+
+If herdr has saved SSH machines (`herdr machine list`), the picker also lists
+their panes. Local panes appear at once. Each machine's panes are added when
+they arrive, in attention order with the Local panes. A machine's rows start
+with its label, for example `! [gpu] work/api/claude · blocked`, so typing
+`gpu` shows only that machine's panes.
+
+The last picker line shows the state of each machine:
+
+- `gpu …`: its panes are loading.
+- `gpu 4`: 4 of its panes are listed.
+- `gpu: <reason>`: herdr could not reach it. herdr waits about 20 seconds
+  before it gives up. You can use the picker while it waits.
+
+The mirror of a machine's pane streams over `ssh` in batch mode, so the
+machine must accept your key without a password or passphrase prompt. A key
+loaded in `ssh-agent` works. herdr-pip runs the machine's `herdr` at the path that
+herdr saved when it first connected to the machine, else the `herdr` on the
+machine's `PATH`. The top row shows `connecting` until the first frame
+arrives. If the connection drops, the peek goes back to the picker with
+`gpu: connection lost: <reason>`.
+
+Limits:
+
+- herdr cannot switch your view to another machine. A jump focuses the pane on
+  that machine, and the peek stays open with
+  `focused on gpu · select gpu to see it`. When you select `gpu` in the
+  sidebar, that pane has focus.
+- herdr can focus a pane on another machine only if an agent runs in it. For
+  any other pane, the top row shows `gpu: jump needs an agent pane`.
+- A peek opened on Local is not drawn while another machine is selected in the
+  sidebar.
+- A peek opened while you view another machine runs on that machine's herdr,
+  if herdr-pip is installed there. Its picker lists that machine's panes and
+  the machines saved there.
+- The peek checks the source's size every 2 seconds for a Local pane and every
+  10 seconds for a machine's pane, because each check is an ssh call.
+
 ### Size
 
 The peek has the source pane's shape at a scale of 50% (20–100%, steps of 10),
@@ -146,13 +185,21 @@ error in the top row.
 | Variable | Effect |
 |---|---|
 | `PIP_FONT` | Font file (TTF/OTF) for the image mirror. |
-| `PIP_SOURCE` | Pane id, for example `w1:p3`. `herdr-pip launch` with this set skips the picker. |
+| `PIP_SOURCE` | Pane id: `w1:p3` on this server, or `w1:p3@gpu` on the saved machine `gpu` (its label or id). `herdr-pip launch` with this set skips the picker. |
 | `XDG_STATE_HOME` | Where the scale and mode files are saved. |
 
 To open a peek on a known pane from a script inside herdr:
 
 ```sh
 HERDR_PLUGIN_ID=herdr-pip PIP_SOURCE=w1:p3 \
+  ~/path/to/herdr-pip/target/release/herdr-pip launch
+```
+
+For a pane on a saved machine, `launch` reads the machine's panes over ssh
+before the peek opens:
+
+```sh
+HERDR_PLUGIN_ID=herdr-pip PIP_SOURCE=w1:p3@gpu \
   ~/path/to/herdr-pip/target/release/herdr-pip launch
 ```
 

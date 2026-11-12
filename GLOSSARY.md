@@ -29,6 +29,10 @@ _Avoid_: thumbnail, screenshot
 A mirror that shows the source pane's bottom rows and left columns as real text, used when an image mirror is unavailable.
 _Avoid_: crop view, fallback mode
 
+**Machine**:
+A saved SSH machine (`herdr machine list`) that runs its own herdr server. A source pane is on Local, the server the peek runs on, or on one machine.
+_Avoid_: host, remote
+
 **Jump**:
 Leaving a peek by moving focus to its source pane.
 _Avoid_: go to, switch, focus
