@@ -244,13 +244,7 @@ fn remote_observe_argv(m: &Machine, remote_herdr: &str, pane_id: &str, cols: u16
         observe.extend([sh_quote("--session"), sh_quote(&m.session)]);
     }
     observe.extend(observe_args(pane_id, cols, rows).iter().map(|arg| sh_quote(arg)));
-    // An observer on an idle pane outlives a dropped ssh, so a watcher on ssh's stdin kills
-    // it; `wait` ends the session when the observer exits by itself. A background job's
-    // stdin is /dev/null, hence fd 3. `sh -c` because the login shell may be fish.
-    let script = format!(
-        "exec 3<&0; {} </dev/null 3<&- & o=$!; {{ cat <&3; kill $o; }} >/dev/null 2>&1 & exec 3<&-; wait $o",
-        observe.join(" ")
-    );
+    let script = stdin_watched(&observe.join(" "));
     let mut argv: Vec<String> = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]
         .into_iter()
         .chain(["-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=2", "-T", "--"])
@@ -258,6 +252,19 @@ fn remote_observe_argv(m: &Machine, remote_herdr: &str, pane_id: &str, cols: u16
         .collect();
     argv.extend([m.target.clone(), format!("sh -c {}", sh_quote(&script))]);
     Ok(argv)
+}
+
+/// A POSIX sh script that runs `observe` until it exits or this script's stdin closes.
+/// An observer on an idle pane outlives a dropped ssh, so a watcher on ssh's stdin kills it.
+/// When the observer exits by itself, the script ends the watcher, which could otherwise
+/// signal a reused pid later, and exits, which ends the ssh session. A background job's
+/// stdin is /dev/null, hence fd 3. Run through `sh -c` because the login shell may be fish.
+fn stdin_watched(observe: &str) -> String {
+    format!(
+        "exec 3<&0; {observe} </dev/null 3<&- & o=$!; \
+         {{ cat <&3 & c=$!; trap \"kill $c; exit\" TERM; wait $c; kill $o; }} >/dev/null 2>&1 & w=$!; \
+         exec 3<&-; wait $o; s=$?; kill $w 2>/dev/null; exit $s"
+    )
 }
 
 /// One word for a POSIX shell, whatever `s` holds.
@@ -396,7 +403,7 @@ mod tests {
     }
 
     #[test]
-    fn remote_observe_runs_a_quoted_stdin_watched_script_over_batch_ssh() {
+    fn remote_observe_runs_a_quoted_script_over_batch_ssh_with_session_only_when_not_default() {
         let argv = remote_observe_argv(&machine("default"), "/home/me/.local/bin/herdr", "w1:p1", 100, 40).unwrap();
         assert_eq!(
             argv[..12],
@@ -404,24 +411,52 @@ mod tests {
              "ServerAliveCountMax=2", "-T", "--", "buildhost1"]
         );
         assert_eq!(argv.len(), 13);
-        let script = "exec 3<&0; '/home/me/.local/bin/herdr' 'terminal' 'session' 'observe' 'w1:p1' '--cols' '100' \
-                      '--rows' '40' </dev/null 3<&- & o=$!; { cat <&3; kill $o; } >/dev/null 2>&1 & exec 3<&-; wait $o";
-        assert_eq!(argv[12], format!("sh -c {}", sh_quote(script)));
+        let observe = "'/home/me/.local/bin/herdr' 'terminal' 'session' 'observe' 'w1:p1' '--cols' '100' '--rows' '40'";
+        assert_eq!(argv[12], format!("sh -c {}", sh_quote(&stdin_watched(observe))));
+        let argv = remote_observe_argv(&machine("work"), "herdr", "w1:p1", 80, 24).unwrap();
+        assert!(argv[12].contains("'\\''herdr'\\'' '\\''--session'\\'' '\\''work'\\'' "), "{}", argv[12]);
+    }
+
+    fn watched(observe: &str) -> std::process::Child {
+        Command::new("sh")
+            .args(["-c", &stdin_watched(observe)])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap()
+    }
+
+    fn exits_soon(child: &mut std::process::Child) -> bool {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            if child.try_wait().unwrap().is_some() {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        false
     }
 
     #[test]
-    fn remote_observe_passes_session_only_when_not_default() {
-        let script = |observe: &str| {
-            let script = format!(
-                "exec 3<&0; {observe} 'terminal' 'session' 'observe' 'w1:p1' '--cols' '80' '--rows' '24' </dev/null \
-                 3<&- & o=$!; {{ cat <&3; kill $o; }} >/dev/null 2>&1 & exec 3<&-; wait $o"
-            );
-            format!("sh -c {}", sh_quote(&script))
-        };
-        let argv = remote_observe_argv(&machine("work"), "herdr", "w1:p1", 80, 24).unwrap();
-        assert_eq!(argv[12], script("'herdr' '--session' 'work'"));
-        let argv = remote_observe_argv(&machine("default"), "herdr", "w1:p1", 80, 24).unwrap();
-        assert_eq!(argv[12], script("'herdr'"));
+    fn closing_stdin_kills_the_observer() {
+        use std::io::BufRead;
+        let mut child = watched(r#"sh -c "echo \$\$; exec sleep 30""#);
+        let mut pid = String::new();
+        std::io::BufReader::new(child.stdout.take().unwrap()).read_line(&mut pid).unwrap();
+        drop(child.stdin.take());
+        assert!(exits_soon(&mut child), "script outlived its stdin");
+        let alive = Command::new("kill").args(["-0", pid.trim()]).stderr(Stdio::null()).status().unwrap();
+        assert!(!alive.success(), "observer {} still running", pid.trim());
+    }
+
+    #[test]
+    fn an_observer_that_exits_ends_the_script_and_its_watcher() {
+        use std::io::Write;
+        let mut child = watched("sleep 0.3");
+        assert!(exits_soon(&mut child), "script outlived its observer");
+        let mut stdin = child.stdin.take().unwrap();
+        let write = stdin.write_all(b"x\n").and_then(|()| stdin.flush());
+        assert_eq!(write.unwrap_err().kind(), io::ErrorKind::BrokenPipe, "a watcher still reads stdin");
     }
 
     #[test]
