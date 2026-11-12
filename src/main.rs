@@ -12,7 +12,7 @@ use crossterm::event::{self, Event, KeyCode, MouseButton, MouseEventKind};
 use crossterm::terminal;
 use fleet::{Inbox, Note};
 use herdr::Source;
-use machine::Owner;
+use machine::{Owner, SourceKey};
 use kitty::Images;
 use mirror::{Ended, Mirror, Observer};
 use picker::Picker;
@@ -51,24 +51,46 @@ fn main() {
     }
 }
 
-/// Plugin action: open the peek, at the source's ratio size when `PIP_SOURCE`
-/// names a pane, else at picker size. A float peek hides while its source is focused.
+/// Plugin action: open the peek, at the source's ratio size when `PIP_SOURCE` names a pane
+/// (`w1:p3`, or `w1:p3@gpu` on a saved machine), else at picker size. A float peek hides
+/// while its Local source is focused. Reading a machine's source here blocks this one-shot
+/// action, not the peek, which gets the result in its env.
 fn launch() -> io::Result<()> {
-    let Some(source_id) = std::env::var("PIP_SOURCE").ok().filter(|id| !id.is_empty()) else {
+    let Some(raw) = std::env::var("PIP_SOURCE").ok().filter(|id| !id.is_empty()) else {
         return herdr::open_peek(None, json!(PICKER_WIDTH), json!(PICKER_HEIGHT), Map::new());
     };
-    let snap = herdr::snapshot()?;
-    let source = find_source(&snap.sources, &source_id)?;
-    let (width, height) = ratio_size(source, snap.area, scale::load());
-    let env = Map::from_iter([("PIP_SOURCE".to_string(), Value::from(source_id.as_str()))]);
-    herdr::open_peek(Some(&source_id), json!(width), json!(height), env)
+    let source = find_source(&raw.parse()?)?;
+    let (width, height) = ratio_size(&source, herdr::snapshot()?.area, scale::load());
+    let env = Map::from_iter([
+        ("PIP_SOURCE".to_string(), Value::from(source.key().to_string())),
+        ("PIP_SOURCE_INFO".to_string(), Value::from(source.info().to_string())),
+    ]);
+    herdr::open_peek(source.hide_rule(), json!(width), json!(height), env)
 }
 
-fn find_source<'a>(sources: &'a [Source], pane_id: &str) -> io::Result<&'a Source> {
-    sources
-        .iter()
-        .find(|s| s.pane_id == pane_id)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("pane {pane_id} not found")))
+/// The source `key` names, read from its owner.
+fn find_source(key: &SourceKey) -> io::Result<Source> {
+    owner_of(key)?
+        .snapshot()?
+        .sources
+        .into_iter()
+        .find(|s| s.pane_id == key.pane_id)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("pane {key} not found")))
+}
+
+/// Reads herdr's machine catalog only for a machine's key.
+fn owner_of(key: &SourceKey) -> io::Result<Owner> {
+    let catalog = if key.machine.is_some() { machine::catalog() } else { Vec::new() };
+    machine::resolve(key, &catalog)
+}
+
+/// The peek's starting source. `launch` passes what it read in `PIP_SOURCE_INFO`, so a
+/// machine's source shows at once; without it (a peek run by hand) the owner is read here.
+fn start_source(raw: &str) -> io::Result<Source> {
+    let key: SourceKey = raw.parse()?;
+    let info = std::env::var("PIP_SOURCE_INFO").ok().and_then(|info| serde_json::from_str::<Value>(&info).ok());
+    let Some(info) = info else { return find_source(&key) };
+    Source::from_info(owner_of(&key)?, key.pane_id, &info).ok_or_else(|| io::Error::other("PIP_SOURCE_INFO: unexpected shape"))
 }
 
 /// Outer popup size: the source scaled by `scale` percent plus border and top row,
@@ -89,19 +111,24 @@ fn peek() -> io::Result<()> {
     let float_id = std::env::var("HERDR_FLOAT_ID").ok();
     let own_pane = std::env::var("HERDR_PANE_ID").ok();
     let mut inbox = Inbox::new();
-    let mut view = match std::env::var("PIP_SOURCE") {
-        Ok(id) if !id.is_empty() => View::mirror(find_source(&herdr::snapshot()?.sources, &id)?.clone())?,
-        _ => picker(own_pane.as_deref(), &mut inbox)?,
+    let mut notice = None;
+    // An unresolvable source opens the picker with the reason instead of an empty float.
+    let mut view = match std::env::var("PIP_SOURCE").ok().filter(|id| !id.is_empty()).map(|raw| start_source(&raw)) {
+        Some(Ok(source)) => View::mirror(source)?,
+        Some(Err(err)) => {
+            notice = Some(err.to_string());
+            picker(own_pane.as_deref(), &mut inbox)?
+        }
+        None => picker(own_pane.as_deref(), &mut inbox)?,
     };
     let mut screen = Screen::enter()?;
-    let mut notice = None;
     let mut raster = None;
     if kitty::probe(PROBE_TIMEOUT)? {
         let (loaded, font_error) = Raster::load();
         raster = Some(loaded);
-        notice = font_error;
+        notice = font_error.or(notice);
     }
-    let mut next_check = Instant::now() + SOURCE_CHECK;
+    let mut next_check = Instant::now() + if let View::Mirror { source, .. } = &view { source_check(source) } else { SOURCE_CHECK };
     // A size check posts exactly one note; at most one is in flight.
     let mut sizing = false;
     let mut scale = scale::load();

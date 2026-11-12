@@ -47,6 +47,25 @@ impl Source {
         matches!(self.owner, Owner::Local).then_some(self.pane_id.as_str())
     }
 
+    /// What a peek needs to show this source without reading its owner again.
+    pub fn info(&self) -> Value {
+        json!({"name": self.name, "status": self.status, "state_change_seq": self.state_change_seq,
+               "cols": self.cols, "rows": self.rows})
+    }
+
+    pub fn from_info(owner: Owner, pane_id: String, info: &Value) -> Option<Source> {
+        let size = |key: &str| info[key].as_u64().and_then(|n| u16::try_from(n).ok()).filter(|n| *n > 0);
+        Some(Source {
+            owner,
+            pane_id,
+            name: info["name"].as_str()?.to_string(),
+            status: info["status"].as_str().map(str::to_string),
+            state_change_seq: info["state_change_seq"].as_u64().unwrap_or(0),
+            cols: size("cols")?,
+            rows: size("rows")?,
+        })
+    }
+
     /// `[gpu] ws/tab/pane` for a machine's pane, `ws/tab/pane` for a Local one.
     pub fn title(&self) -> String {
         match self.owner.label() {
@@ -307,6 +326,8 @@ mod tests {
         assert_eq!(source.title(), "ws/tab/claude");
         assert_eq!(source.key().to_string(), "w1:p1");
         source.owner = Owner::Machine(crate::machine::test_machine("af84", "gpu"));
+        assert_eq!(Source::from_info(source.owner.clone(), "w1:p1".into(), &source.info()), Some(source.clone()));
+        assert_eq!(Source::from_info(Owner::Local, "w1:p1".into(), &json!({"name": "x", "cols": 0, "rows": 9})), None);
         assert_eq!(source.hide_rule(), None);
         assert_eq!(source.title(), "[gpu] ws/tab/claude");
         assert_eq!(source.key().to_string(), "w1:p1@af84");
