@@ -119,11 +119,19 @@ impl FromStr for SourceKey {
             Some((pane_id, machine)) => (pane_id, Some(machine)),
             None => (s, None),
         };
-        if pane_id.is_empty() || machine == Some("") {
+        if machine == Some("") || check_pane_id(pane_id).is_err() {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("bad source {s:?}")));
         }
         Ok(SourceKey { machine: machine.map(str::to_string), pane_id: pane_id.to_string() })
     }
+}
+
+/// A pane id herdr's CLI takes as an argument: one that starts with `-` would parse as a flag.
+pub fn check_pane_id(id: &str) -> io::Result<&str> {
+    if id.is_empty() || id.starts_with('-') {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("bad pane id {id:?}")));
+    }
+    Ok(id)
 }
 
 /// The enabled machines this server's herdr knows, in catalog order. Empty when the list
@@ -306,6 +314,9 @@ mod tests {
         assert!("@gpu".parse::<SourceKey>().is_err());
         assert!("w1:p3@".parse::<SourceKey>().is_err());
         assert!("".parse::<SourceKey>().is_err());
+        assert!("--help".parse::<SourceKey>().is_err());
+        assert!("-w1@gpu".parse::<SourceKey>().is_err());
+        assert_eq!(check_pane_id("w1:p-1").unwrap(), "w1:p-1");
     }
 
     #[test]

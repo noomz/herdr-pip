@@ -178,7 +178,7 @@ pub fn parse_snapshot(snap: &Value, owner: &Owner) -> Option<Snapshot> {
         .as_array()?
         .iter()
         .filter_map(|pane| {
-            let pane_id = pane["pane_id"].as_str()?;
+            let pane_id = pane["pane_id"].as_str().filter(|id| crate::machine::check_pane_id(id).is_ok())?;
             let rect = layouts.iter().find_map(|layout| {
                 layout["panes"]
                     .as_array()?
@@ -309,6 +309,23 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn drops_a_pane_whose_id_would_parse_as_a_flag() {
+        let snap = json!({
+            "focused_tab_id": "w1:t1",
+            "layouts": [{"tab_id": "w1:t1", "area": {"width": 80, "height": 24}, "panes": [
+                {"pane_id": "--help", "rect": {"width": 40, "height": 24}},
+                {"pane_id": "w1:p2", "rect": {"width": 40, "height": 24}}
+            ]}],
+            "panes": [
+                {"pane_id": "--help", "workspace_id": "w1", "tab_id": "w1:t1"},
+                {"pane_id": "w1:p2", "workspace_id": "w1", "tab_id": "w1:t1"}
+            ]
+        });
+        let ids: Vec<String> = parse_snapshot(&snap, &Owner::Local).unwrap().sources.into_iter().map(|s| s.pane_id).collect();
+        assert_eq!(ids, ["w1:p2"]);
     }
 
     #[test]
