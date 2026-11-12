@@ -66,7 +66,7 @@ impl Owner {
             Owner::Local => herdr::call("pane.focus", json!({"pane_id": pane_id})).map(drop),
             Owner::Machine(m) => {
                 let output = herdr_cli().args(["--machine", &m.id, "agent", "focus", pane_id]).output()?;
-                match api_error(&output.stdout) {
+                match output_error(&output) {
                     _ if output.status.success() => Ok(()),
                     Some((code, _)) if code == "agent_not_found" => {
                         Err(io::Error::other("jump needs an agent pane"))
@@ -171,19 +171,25 @@ fn parse_api_snapshot(stdout: &[u8], owner: &Owner) -> io::Result<Snapshot> {
         .ok_or_else(|| io::Error::other("api snapshot: unexpected shape"))
 }
 
-/// `(code, message)` of the `{"error": ...}` a `--machine` command prints on stdout.
-fn api_error(stdout: &[u8]) -> Option<(String, String)> {
-    let response: Value = serde_json::from_slice(stdout).ok()?;
+/// `(code, message)` of a herdr `{"error": ...}` response.
+fn api_error(json: &[u8]) -> Option<(String, String)> {
+    let response: Value = serde_json::from_slice(json).ok()?;
     let error = response.get("error")?;
     let code = error["code"].as_str().unwrap_or("error").to_string();
     let message = error["message"].as_str().filter(|m| !m.is_empty()).map_or_else(|| code.clone(), str::to_string);
     Some((code, message))
 }
 
-/// Why a herdr CLI call failed, in one line. API errors arrive as JSON on stdout; usage
-/// and ssh errors as text on stderr.
+/// A CLI verb prints an API error as JSON on stderr; `api snapshot` may carry one in its
+/// response on stdout.
+fn output_error(output: &Output) -> Option<(String, String)> {
+    api_error(&output.stderr).or_else(|| api_error(&output.stdout))
+}
+
+/// Why a herdr CLI call failed, in one line: an API error's message, else the first line of
+/// stderr (usage and ssh errors).
 fn cli_failure(output: &Output) -> String {
-    api_error(&output.stdout)
+    output_error(output)
         .map(|(_, message)| message)
         .or_else(|| first_line(&output.stderr).map(|line| unwrap_debug_error(&line)))
         .unwrap_or_else(|| "failed".to_string())
@@ -354,8 +360,9 @@ mod tests {
             stderr: stderr.as_bytes().to_vec(),
         };
         let api = r#"{"error":{"code":"agent_not_found","message":"agent target w9:p9 not found"},"id":"cli"}"#;
+        assert_eq!(cli_failure(&output(1, "", api)), "agent target w9:p9 not found");
         assert_eq!(cli_failure(&output(1, api, "")), "agent target w9:p9 not found");
-        assert_eq!(api_error(api.as_bytes()).unwrap().0, "agent_not_found");
+        assert_eq!(output_error(&output(1, "", api)).unwrap().0, "agent_not_found");
         let ssh = "\nssh: connect to host 192.0.2.1 port 22: Operation timed out\nmore\n";
         assert_eq!(cli_failure(&output(255, "", ssh)), "ssh: connect to host 192.0.2.1 port 22: Operation timed out");
         assert_eq!(cli_failure(&output(1, "", "")), "failed");
