@@ -78,18 +78,18 @@ impl Owner {
     }
 
     /// The program and arguments that stream `terminal.frame` NDJSON for `pane_id`.
-    pub fn observe_command(&self, pane_id: &str, cols: u16, rows: u16) -> Command {
+    pub fn observe_command(&self, pane_id: &str, cols: u16, rows: u16) -> io::Result<Command> {
         let argv = match self {
             Owner::Local => {
                 let mut argv = vec![herdr_bin()];
                 argv.extend(observe_args(pane_id, cols, rows));
                 argv
             }
-            Owner::Machine(m) => remote_observe_argv(m, &remote_herdr(m), pane_id, cols, rows),
+            Owner::Machine(m) => remote_observe_argv(m, &remote_herdr(m), pane_id, cols, rows)?,
         };
         let mut command = Command::new(&argv[0]);
         command.args(&argv[1..]);
-        command
+        Ok(command)
     }
 }
 
@@ -230,7 +230,15 @@ fn observe_args(pane_id: &str, cols: u16, rows: u16) -> Vec<String> {
 /// `herdr --machine` refuses `observe`, so the stream runs over plain ssh. BatchMode turns
 /// a password prompt into a failure instead of a hang in a float that takes no input; the
 /// keepalive detects a dead link, which `-T` alone does not.
-fn remote_observe_argv(m: &Machine, remote_herdr: &str, pane_id: &str, cols: u16, rows: u16) -> Vec<String> {
+fn remote_observe_argv(m: &Machine, remote_herdr: &str, pane_id: &str, cols: u16, rows: u16) -> io::Result<Vec<String>> {
+    // The script reaches the remote login shell as one single-quoted word. POSIX shells and
+    // fish read it the same only while no value holds `'` or `\`, so such values are refused
+    // rather than given a second encoding.
+    for (what, value) in [("session", m.session.as_str()), ("herdr path", remote_herdr), ("pane id", pane_id)] {
+        if value.contains(['\'', '\\']) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("{what} {value:?} holds ' or \\")));
+        }
+    }
     let mut observe = vec![sh_quote(remote_herdr)];
     if m.session != "default" {
         observe.extend([sh_quote("--session"), sh_quote(&m.session)]);
@@ -238,7 +246,7 @@ fn remote_observe_argv(m: &Machine, remote_herdr: &str, pane_id: &str, cols: u16
     observe.extend(observe_args(pane_id, cols, rows).iter().map(|arg| sh_quote(arg)));
     // An observer on an idle pane outlives a dropped ssh, so a watcher on ssh's stdin kills
     // it; `wait` ends the session when the observer exits by itself. A background job's
-    // stdin is /dev/null, hence fd 3. `sh -c` because the login shell may not be POSIX.
+    // stdin is /dev/null, hence fd 3. `sh -c` because the login shell may be fish.
     let script = format!(
         "exec 3<&0; {} </dev/null 3<&- & o=$!; {{ cat <&3; kill $o; }} >/dev/null 2>&1 & exec 3<&-; wait $o",
         observe.join(" ")
@@ -249,7 +257,7 @@ fn remote_observe_argv(m: &Machine, remote_herdr: &str, pane_id: &str, cols: u16
         .map(str::to_string)
         .collect();
     argv.extend([m.target.clone(), format!("sh -c {}", sh_quote(&script))]);
-    argv
+    Ok(argv)
 }
 
 /// One word for a POSIX shell, whatever `s` holds.
@@ -389,7 +397,7 @@ mod tests {
 
     #[test]
     fn remote_observe_runs_a_quoted_stdin_watched_script_over_batch_ssh() {
-        let argv = remote_observe_argv(&machine("default"), "/home/me/.local/bin/herdr", "w1:p1", 100, 40);
+        let argv = remote_observe_argv(&machine("default"), "/home/me/.local/bin/herdr", "w1:p1", 100, 40).unwrap();
         assert_eq!(
             argv[..12],
             ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15", "-o",
@@ -410,10 +418,18 @@ mod tests {
             );
             format!("sh -c {}", sh_quote(&script))
         };
-        let argv = remote_observe_argv(&machine("work's"), "herdr", "w1:p1", 80, 24);
-        assert_eq!(argv[12], script(r"'herdr' '--session' 'work'\''s'"));
-        let argv = remote_observe_argv(&machine("default"), "herdr", "w1:p1", 80, 24);
+        let argv = remote_observe_argv(&machine("work"), "herdr", "w1:p1", 80, 24).unwrap();
+        assert_eq!(argv[12], script("'herdr' '--session' 'work'"));
+        let argv = remote_observe_argv(&machine("default"), "herdr", "w1:p1", 80, 24).unwrap();
         assert_eq!(argv[12], script("'herdr'"));
+    }
+
+    #[test]
+    fn remote_observe_refuses_a_value_the_remote_shell_could_misread() {
+        let err = |m: &Machine, herdr: &str, pane: &str| remote_observe_argv(m, herdr, pane, 80, 24).unwrap_err().to_string();
+        assert_eq!(err(&machine("work's"), "herdr", "w1:p1"), r#"session "work's" holds ' or \"#);
+        assert_eq!(err(&machine("default"), r"C:\herdr", "w1:p1"), r#"herdr path "C:\\herdr" holds ' or \"#);
+        assert_eq!(err(&machine("default"), "herdr", "w1:p'1"), r#"pane id "w1:p'1" holds ' or \"#);
     }
 
     #[test]

@@ -112,9 +112,11 @@ fn peek() -> io::Result<()> {
     let own_pane = std::env::var("HERDR_PANE_ID").ok();
     let mut inbox = Inbox::new();
     let mut notice = None;
-    // An unresolvable source opens the picker with the reason instead of an empty float.
-    let mut view = match std::env::var("PIP_SOURCE").ok().filter(|id| !id.is_empty()).map(|raw| start_source(&raw)) {
-        Some(Ok(source)) => View::mirror(source)?,
+    // An unresolvable or unobservable source opens the picker with the reason instead of an
+    // empty float.
+    let start = std::env::var("PIP_SOURCE").ok().filter(|id| !id.is_empty());
+    let mut view = match start.map(|raw| start_source(&raw).and_then(View::mirror)) {
+        Some(Ok(view)) => view,
         Some(Err(err)) => {
             notice = Some(err.to_string());
             picker(own_pane.as_deref(), &mut inbox)?
@@ -144,9 +146,14 @@ fn peek() -> io::Result<()> {
                     next_check = Instant::now() + source_check(source);
                     let resized = current.filter(|c| key == source.key() && (c.cols, c.rows) != (source.cols, source.rows));
                     if let Some(resized) = resized {
-                        *observer = observe(&resized)?;
-                        *source = resized;
-                        screen.invalidate();
+                        match observe(&resized) {
+                            Ok(resized_observer) => {
+                                *observer = resized_observer;
+                                *source = resized;
+                                screen.invalidate();
+                            }
+                            Err(err) => notice = Some(err.to_string()),
+                        }
                     }
                 }
                 (Note::Sized { .. }, _) => sizing = false,
@@ -244,6 +251,13 @@ fn peek() -> io::Result<()> {
             // The picker's copy of the source, not a fresh read: a machine's read would block
             // the loop, and a pane closed since then reports itself as `source closed`.
             Action::Peek(source) => {
+                let mirror = match View::mirror(source.clone()) {
+                    Ok(mirror) => mirror,
+                    Err(err) => {
+                        notice = Some(err.to_string());
+                        continue;
+                    }
+                };
                 notice = None;
                 if let Some(float_id) = &float_id {
                     let (width, height) = ratio_size(&source, herdr::snapshot()?.area, scale);
@@ -251,7 +265,7 @@ fn peek() -> io::Result<()> {
                     notice = retargeted.err().map(|err| err.to_string());
                 }
                 next_check = Instant::now() + source_check(&source);
-                view = View::mirror(source)?;
+                view = mirror;
                 screen.invalidate();
             }
         }
@@ -271,8 +285,13 @@ impl View {
     }
 }
 
+/// Errors name the source's machine.
 fn observe(source: &Source) -> io::Result<Observer> {
-    Observer::spawn(source.owner.observe_command(&source.pane_id, source.cols, source.rows), source.cols, source.rows)
+    source
+        .owner
+        .observe_command(&source.pane_id, source.cols, source.rows)
+        .and_then(|command| Observer::spawn(command, source.cols, source.rows))
+        .map_err(|err| io::Error::new(err.kind(), labelled(source, err.to_string())))
 }
 
 fn source_check(source: &Source) -> Duration {
