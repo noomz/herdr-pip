@@ -126,6 +126,7 @@ impl Picker {
             vec![format!("\x1b[2m  {text}").into_bytes()]
         } else {
             let selected = self.selected_index(&matches);
+            let pinned = matches[selected].key();
             let offset = if selected < self.offset {
                 selected
             } else if rows > 0 && selected >= self.offset + rows {
@@ -144,6 +145,8 @@ impl Picker {
                 })
                 .collect();
             self.laid_out = shown.iter().map(|s| s.key()).collect();
+            // Pin the highlighted row, so rows that merge in later cannot move Enter's target.
+            self.selected = Some(pinned);
             self.offset = offset;
             lines
         };
@@ -340,6 +343,18 @@ mod tests {
         assert_eq!(picker.selected().unwrap().pane_id, "l-shell");
         picker.merge(&gpu, Ok(vec![on(&gpu, "d-blocked", Some("blocked"), 3)]));
         assert_eq!(ids(&picker), ["d-blocked", "l-idle", "l-shell"]);
+    }
+
+    #[test]
+    fn default_highlight_stays_on_the_painted_row_when_a_machine_row_sorts_above_it() {
+        let gpu = test_machine("af84", "gpu");
+        let mut picker = Picker::new(&snapshot(vec![source("l-shell", None, 0)], "x"), None, 1, vec![Arc::clone(&gpu)]);
+        picker.lines(40, 5);
+        picker.merge(&gpu, Ok(vec![on(&gpu, "d-blocked", Some("blocked"), 3)]));
+        assert_eq!(ids(&picker), ["d-blocked", "l-shell"]);
+        assert_eq!(picker.selected().unwrap().pane_id, "l-shell");
+        let lines = text(&picker.lines(40, 5));
+        assert!(lines[1].starts_with("\x1b[7m"), "{lines:?}");
     }
 
     #[test]
